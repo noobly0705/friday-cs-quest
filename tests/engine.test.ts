@@ -1,0 +1,5 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {available,empty,finish,read,write} from '../src/engine.ts';
+const answers=(n:number)=>Array.from({length:5},(_,i)=>({first:i<n,correct:true,selected:0}));
+test('first 80% unlock and persisted refresh',()=>{let p=empty();assert(!available(p,'types',1));finish(p,'types',0,answers(4));assert(available(p,'types',1));const m=new Map();let s={setItem:(k:string,v:string)=>m.set(k,v),getItem:(k:string)=>m.get(k)} as Storage;write(s,p);const q=read(s);assert(q.passed['types:0']);assert.equal(q.xp,50);finish(q,'types',0,answers(5));assert.equal(q.xp,50)});
+test('60% does not unlock even after retry',()=>{let p=empty();finish(p,'types',0,answers(3));assert(!available(p,'types',1));assert.equal(Object.keys(p.wrong).length,2);assert(!available(p,'logic',0))});
+test('prerequisites',()=>{let p=empty();for(let i=0;i<3;i++)finish(p,'types',i,answers(5));assert(available(p,'logic',0));assert(!available(p,'collections',0));});
