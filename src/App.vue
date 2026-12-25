@@ -1,13 +1,37 @@
 <script setup lang="ts">
-import {computed,ref,watch} from 'vue'
+import {computed,ref,watch,onMounted,onUnmounted} from 'vue'
 import {VueFlow,Background,Controls,type Node,type Edge} from '@xyflow/vue'
 import '@xyflow/vue/style.css'
 import {skills,levels,key,type Question} from './course'
-import {available,day,finish,later,read,streak,write,type Attempt} from './engine'
-const p=ref(read(localStorage));const tab=ref<'map'|'knowledge'|'review'>('map')
+import {available,day,finish,read,streak,write,reviewResult,type Attempt} from './engine'
+import {mergeProgress,normalize,fingerprint} from './merge'
+const p=ref(normalize(read(localStorage)));const tab=ref<'map'|'knowledge'|'review'>('map')
 const selected=ref('types'); const skill=computed(()=>skills.find(s=>s.id===selected.value)!)
 const error=ref(''); const toast=ref('')
-watch(p,()=>{try{write(localStorage,p.value)}catch{error.value='浏览器无法保存进度，请检查隐私或存储设置。'}},{deep:true})
+const syncLabel=ref('等待同步'),syncStyle=ref('pending'),lastSync=ref(''),busy=ref(false);let queued=false,timer:ReturnType<typeof setTimeout>|undefined,poll:ReturnType<typeof setInterval>|undefined,lastServerFingerprint=''
+function queueSync(ms=450){if(timer)clearTimeout(timer);timer=setTimeout(()=>{void syncNow()},ms)}
+async function syncNow(){
+ if(busy.value){queued=true;return}
+ if(!navigator.onLine){syncLabel.value='离线 · 本地已保存';syncStyle.value='pending';return}
+ busy.value=true;syncLabel.value='同步中…';syncStyle.value='pending'
+ try{
+  const snapshot=normalize(p.value)
+  const res=await fetch('/api/progress',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({progress:snapshot}),cache:'no-store',credentials:'same-origin'})
+  if(!res.ok)throw Error(String(res.status))
+  const data=await res.json();if(!data||!data.progress||typeof data.version!=='number')throw Error('invalid sync response')
+  lastServerFingerprint=fingerprint(data.progress)
+  const merged=mergeProgress(p.value,data.progress)
+  if(fingerprint(merged)!==fingerprint(p.value))p.value=merged
+  if(fingerprint(merged)!==lastServerFingerprint){queued=true;syncLabel.value='同步中…'}else{syncLabel.value='云端已同步';syncStyle.value='ok';lastSync.value=new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}
+ }catch(e){syncLabel.value='本地已保存 · 待同步';syncStyle.value='pending'}
+ finally{busy.value=false;if(queued){queued=false;queueSync(300)}}
+}
+const onVisible=()=>{if(document.visibilityState==='visible')queueSync(0)}
+const onOffline=()=>{syncLabel.value='离线 · 本地已保存';syncStyle.value='pending'}
+const onOnline=()=>queueSync(0)
+onMounted(()=>{queueSync(0);window.addEventListener('online',onOnline);window.addEventListener('offline',onOffline);window.addEventListener('focus',onVisible);document.addEventListener('visibilitychange',onVisible);poll=setInterval(onVisible,45000)})
+onUnmounted(()=>{if(timer)clearTimeout(timer);if(poll)clearInterval(poll);window.removeEventListener('online',onOnline);window.removeEventListener('offline',onOffline);window.removeEventListener('focus',onVisible);document.removeEventListener('visibilitychange',onVisible)})
+watch(p,()=>{try{write(localStorage,p.value)}catch{error.value='浏览器无法保存进度，请检查隐私或存储设置。'}if(fingerprint(p.value)!==lastServerFingerprint)queueSync()},{deep:true})
 const total=computed(()=>Object.values(p.value.passed).filter(Boolean).length)
 const due=computed(()=>Object.entries(p.value.wrong).filter(([,v])=>v.due<=day()))
 const level=ref(0), active=ref(false), index=ref(0), chosen=ref(-1), checked=ref(false), missed=ref(false), ans=ref<Attempt[]>([]), result=ref<number|null>(null)
@@ -25,7 +49,7 @@ function start(id:string,i:number){if(!unlocked(id,i))return;selected.value=id;l
 function resume(){if(firstTodo.value)start(firstTodo.value.s,firstTodo.value.l)}
 function submit(){if(chosen.value<0||checked.value)return;checked.value=true;if(chosen.value!==current.value.answer)missed.value=true}
 function retry(){chosen.value=-1;checked.value=false;missed.value=true}
-function advance(){if(!checked.value)return;const correct=chosen.value===current.value.answer;ans.value.push({first:correct&&!missed.value,correct,selected:chosen.value});if(reviewId.value){if(correct){const w=p.value.wrong[reviewId.value];if(w){const steps=[3,7];if(w.step>=2)delete p.value.wrong[reviewId.value];else{w.due=later(steps[w.step]!);w.step++}}}else if(p.value.wrong[reviewId.value])p.value.wrong[reviewId.value]!.due=later(1);active.value=false;toast.value=correct?'复习完成，已更新复习日期。':'待复习记录已保留。';reviewId.value='';return}
+function advance(){if(!checked.value)return;const correct=chosen.value===current.value.answer;ans.value.push({first:correct&&!missed.value,correct,selected:chosen.value});if(reviewId.value){reviewResult(p.value,reviewId.value,correct);active.value=false;toast.value=correct?'复习完成，已更新复习日期。':'待复习记录已保留。';reviewId.value='';return}
 if(index.value+1<questions.value.length){index.value++;chosen.value=-1;checked.value=false;missed.value=false}else{result.value=finish(p.value,selected.value,level.value,ans.value);active.value=false}}
 function review(id:string){const [s,l,i]=id.split(':');if(!s||l===undefined||i===undefined)return;selected.value=s;level.value=Number(l);index.value=Number(i);reviewId.value=id;active.value=true;result.value=null;chosen.value=-1;checked.value=false;missed.value=false;ans.value=[]}
 function skip(){p.value.skipped[selected.value]=true;toast.value='已标记跳过，未计入掌握。';if(firstTodo.value)selected.value=firstTodo.value.s}
@@ -33,17 +57,17 @@ function copyProgress(){const t='CS Quest 学习进度 '+day()+'\nXP '+p.value.x
 </script>
 <template>
 <header class="top"><a class="brand" href="#" @click.prevent="tab='map'"><span class="brand-icon">F<span>✦</span></span><div>星期五<span class="brand-sub">CS QUEST</span></div></a><div class="stats"><div><b>⚡ {{p.xp}}</b><small>经验值</small></div><div><b>🔥 {{streak(p)}}</b><small>连续学习</small></div><div><b>{{total}}/9</b><small>已通关</small></div></div></header>
-<main class="layout"><aside class="sidebar"><div class="eyebrow">12 周学习计划</div><h2>你的学习路径</h2><div class="meter"><i :style="{width:(total/9*100)+'%'}"></i></div><p class="muted small">第一个模块 · {{total}} / 9 小关</p><button @click="tab='map'" :class="{navActive:tab==='map'}">◉ 课程地图</button><button @click="tab='knowledge'" :class="{navActive:tab==='knowledge'}">▤ 知识地图</button><button @click="tab='review'" :class="{navActive:tab==='review'}">↻ 错题复习 <span class="badge">{{due.length}}</span></button><div class="road"><p><b>01</b> 编程与数据基础 <span>进行中</span></p><p>02 前后端与请求链 <span>后续</span></p><p>03 系统架构与工程 <span>后续</span></p><p>04 AI 应用与 Agent <span>后续</span></p></div><button class="export" @click="copyProgress">复制学习进度</button><p class="fine">进度仅保存在当前浏览器；不需要账号或外部服务。</p></aside>
+<main class="layout"><aside class="sidebar"><div class="eyebrow">12 周学习计划</div><h2>你的学习路径</h2><div class="meter"><i :style="{width:(total/9*100)+'%'}"></i></div><p class="muted small">第一个模块 · {{total}} / 9 小关</p><button @click="tab='map'" :class="{navActive:tab==='map'}">◉ 课程地图</button><button @click="tab='knowledge'" :class="{navActive:tab==='knowledge'}">▤ 知识地图</button><button @click="tab='review'" :class="{navActive:tab==='review'}">↻ 错题复习 <span class="badge">{{due.length}}</span></button><div class="road"><p><b>01</b> 编程与数据基础 <span>进行中</span></p><p>02 前后端与请求链 <span>后续</span></p><p>03 系统架构与工程 <span>后续</span></p><p>04 AI 应用与 Agent <span>后续</span></p></div><button class="export" @click="copyProgress">复制学习进度</button><p class="fine">学习记录随你的 ChatGPT 账号同步，断网时本地保留。</p></aside>
 <section class="content">
 <div class="hero"><div><span class="eyebrow">MODULE 01 · FOUNDATIONS</span><h1>编程基础闯关</h1><p>点亮知识节点，从看懂代码开始。</p></div><div class="hero-art">⌘<span>01</span></div></div>
-<div class="mobile-tabs"><button @click="tab='map'">课程地图</button><button @click="tab='knowledge'">知识地图</button><button @click="tab='review'">错题 {{due.length}}</button></div>
+<div class="syncbar" role="status"><span :class="['sync-dot',syncStyle]"></span><b>{{syncLabel}}</b><small v-if="lastSync">最近 {{lastSync}}</small><button @click="syncNow" :disabled="busy">↻ 立即同步</button></div><div class="mobile-tabs"><button @click="tab='map'">课程地图</button><button @click="tab='knowledge'">知识地图</button><button @click="tab='review'">错题 {{due.length}}</button></div>
 <div v-if="error" class="alert">{{error}}</div><div v-if="toast" class="notice" role="status" @click="toast=''">{{toast}}</div>
 <div v-if="result!==null" class="result"><div class="big-icon">{{result>=4?'★':'↻'}}</div><h2>{{result>=4?'关卡已通过！':'再练一轮就更稳了'}}</h2><p>首次正确率 <b>{{result}}/5 · {{result*20}}%</b> · 当前总 XP {{p.xp}}</p><p>{{result>=4?'新等级已解锁。':'未达到80%；复习错题后再挑战（重试不会重复加分）。'}}</p><button class="primary" @click="result=null;tab='map'">返回课程地图</button></div>
 <template v-else-if="tab==='map'"><div class="section-top"><h2>课程地图 <span>Lesson map</span></h2><button v-if="firstTodo" class="primary compact" @click="resume">继续学习</button></div>
 <div class="path"><div v-for="(s,i) in skills" :key="s.id" class="path-row"><div :class="['path-node',finished(s.id)?'done':unlocked(s.id,0)?'ready':'locked']"><span>{{finished(s.id)?'✓':unlocked(s.id,0)?'▶':'🔒'}}</span></div><article class="lesson-card" :class="{selected:selected===s.id}"><button class="lesson-head" @click="selected=s.id"><span class="unit-num">0{{i+1}}</span><div><h3>{{s.title}} <span>{{s.en}}</span></h3><p>{{s.summary}}</p></div><span class="state" :class="{done:finished(s.id)}">{{stateName(s.id)}}</span></button><div class="prereq">先修：{{s.pre.length?s.pre.map(x=>skills.find(k=>k.id===x)?.title).join('、'):'无，直接开始'}}</div><div class="levels"><div v-for="(l,j) in levels" :key="l" class="level"><button :disabled="!unlocked(s.id,j)" :class="['circle',passed(s.id,j)?'done':unlocked(s.id,j)?'ready':'locked']" @click="start(s.id,j)" :aria-label="s.title+' '+l">{{passed(s.id,j)?'✓':unlocked(s.id,j)?'▶':'🔒'}}</button><b>{{l}}</b><small>{{['Beginner','Intermediate','Advanced'][j]}}</small></div></div><div class="card-foot"><span>首次正确率 ≥ 80% 解锁下一档</span><button v-if="selected===s.id&&!finished(s.id)&&!p.skipped[s.id]&&unlocked(s.id,0)" class="text-btn" @click="skip">跳过知识点</button></div></article></div></div></template>
 <template v-else-if="tab==='knowledge'"><div class="section-top"><h2>知识地图 <span>Knowledge map</span></h2></div><p class="muted">连线表示先修关系。点击节点，查看课程对应内容。</p><div class="graph"><VueFlow :nodes="nodes" :edges="edges" :nodes-draggable="false" :nodes-connectable="false" fit-view @node-click="({node})=>{selected=node.id;tab='map'}"><Background/><Controls/></VueFlow></div><div class="knowledge-list"><button v-for="s in skills" @click="selected=s.id;tab='map'" :key="s.id"><b>{{s.title}}</b><span>{{stateName(s.id)}}</span></button></div></template>
 <template v-else><div class="section-top"><h2>错题复习 <span>Practice</span></h2></div><p class="muted">优先复习到期错题，间隔 1 / 3 / 7 天。</p><div v-if="!Object.keys(p.wrong).length" class="empty-state">✓ 暂无错题。继续学习吧！</div><div v-for="(w,id) in p.wrong" :key="id" class="review-row"><div><b>{{skills.find(s=>s.id===id.split(':')[0])?.title}} · 第{{Number(id.split(':')[2])+1}}题</b><p>{{w.due<=day()?'今日到期':'计划 '+w.due}}</p></div><button class="primary compact" @click="review(id)">复习</button></div></template>
-<footer>本课程为独立学习工具 · 题库版本 1.0 · 知识地图由 Vue Flow 提供</footer>
+<footer>本课程为独立学习工具 · 题库版本 1.0 · 云同步 1.1 · 知识地图由 Vue Flow 提供</footer>
 </section></main>
 <div v-if="active" class="overlay"><section class="quiz" role="dialog" aria-modal="true" aria-label="答题"><div class="quiz-top"><button class="text-btn" @click="active=false">× 退出</button><span>{{skill.title}} · {{reviewId?'错题复习':levels[level]}}</span><b>{{reviewId?'复习':(index+1)+'/5'}}</b></div><div class="meter"><i :style="{width:reviewId?'100%':(index/5*100)+'%'}"></i></div><div class="question-label">{{reviewId?'复习卡':'选择一个答案'}}</div><h2>{{current.q}}</h2><button v-for="(o,i) in current.options" :key="i" :disabled="checked" :class="['option',chosen===i?'chosen':'',checked&&chosen===i?(i===current.answer?'correct':'incorrect'):'']" @click="chosen=i"><span>{{['A','B','C','D'][i]}}</span>{{o}}</button><div v-if="checked" :class="['feedback',chosen===current.answer?'correct':'incorrect']"><b>{{chosen===current.answer?'答对了！':'这道题值得再想一下'}}</b><p>{{current.why}}</p></div><div class="quiz-buttons"><button v-if="!checked" class="primary" :disabled="chosen<0" @click="submit">检查答案</button><template v-else><button v-if="chosen!==current.answer" class="secondary" @click="retry">再试一次</button><button class="primary" @click="advance">{{reviewId?'完成复习':index===4?'查看成绩':'继续'}}</button></template></div><p class="fine">评分只统计首次作答。退出本轮将放弃本轮未结算的答案。</p></section></div>
 </template>
