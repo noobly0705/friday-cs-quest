@@ -12,3 +12,18 @@ test('two simulated devices sync with authenticated user; no double XP or loss',
 test('unauthenticated requests cannot read or write; cross-origin rejected',async()=>{const db=mockDB();assert.equal((await progressAPI(req(null),db)).status,401);assert.equal((await progressAPI(req(null,empty()),db)).status,401);const evil=new Request('https://example.test/api/progress',{method:'POST',headers:{'oai-authenticated-user-id':'x','origin':'https://evil.test','content-type':'application/json'},body:JSON.stringify({progress:empty()})});assert.equal((await progressAPI(evil,db)).status,403)})
 test('cleared review tombstone prevents old offline snapshot resurrection',()=>{const a=empty();finish(a,'types',0,answers(4));const stale=structuredClone(a);for(let i=0;i<3;i++)reviewResult(a,'types:0:4',true);assert(!a.wrong['types:0:4']);const result=mergeProgress(a,stale);assert(!result.wrong['types:0:4']);assert.equal(fingerprint(mergeProgress(a,stale)),fingerprint(mergeProgress(stale,a)))})
 test('legacy local progress imports once and preserves progress after offline retry',()=>{const a=empty();finish(a,'types',0,answers(4));const old=JSON.parse(JSON.stringify(a));delete old.reviewed;delete old.wrong['types:0:4'].updatedAt;const b=mergeProgress(empty(),old);assert(b.passed['types:0']);assert.equal(b.xp,40);assert.equal(fingerprint(mergeProgress(b,old)),fingerprint(b));assert(b.wrong['types:0:4'])})
+test('module 3 cloud progress survives refresh and concurrent stale snapshots from three devices',async()=>{
+ const db=mockDB(),p=empty()
+ for(const id of ['types','logic','collections','http','json-api','request-flow'])for(let l=0;l<3;l++)finish(p,id,l,answers())
+ const original=structuredClone(p)
+ let r=await progressAPI(req('runtime-test',p),db);assert.equal(r.status,200)
+ const a=(await(await progressAPI(req('runtime-test'),db)).json()).progress
+ finish(a,'compiler-jit',0,answers(4));r=await progressAPI(req('runtime-test',a),db);assert.equal(r.status,200)
+ const b=(await(await progressAPI(req('runtime-test'),db)).json()).progress
+ assert(b.passed['compiler-jit:0']);finish(b,'compiler-jit',1,answers())
+ const replies=await Promise.all([progressAPI(req('runtime-test',b),db),progressAPI(req('runtime-test',original),db),progressAPI(req('runtime-test',a),db)])
+ assert(replies.every(x=>x.status===200))
+ const c=(await(await progressAPI(req('runtime-test'),db)).json()).progress
+ assert.equal(c.xp,990);assert(c.passed['compiler-jit:1']);assert(c.wrong['compiler-jit:0:4'])
+ assert.equal((await(await progressAPI(req('another-user'),db)).json()).progress.xp,0)
+})
